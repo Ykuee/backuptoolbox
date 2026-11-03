@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">备份工具箱17</string>
+    <string name="search_hint">搜索应用名或包名</string>
+    <string name="show_system">系统应用</string>
+    <string name="backup_selected">备份选中</string>
+    <string name="restore_selected">恢复选中</string>
+    <string name="refresh">刷新</string>
+    <string name="select_all">全选</string>
+    <string name="unselect_all">取消全选</string>
+    <string name="loading">正在读取应用列表…</string>
+    <string name="no_root">未取得 root：授权弹窗被拒或超时。请点「刷新」重试并在弹窗选择允许。</string>
+    <string name="root_exec_denied">su 被拒绝执行：root 授权记录的 uid 与本应用当前 uid 不一致（卸载重装后常见）。请在 Su Manager 里把本应用的 root 开关关掉再打开，然后点「刷新」。</string>
+    <string name="scope_all">全部</string>
+    <string name="scope_apk">APK</string>
+    <string name="scope_data">data</string>
+    <string name="scope_user">user</string>
+    <string name="app_list_blocked">系统只返回了本应用：请在「读取应用列表」弹窗选择允许，或在 设置→应用设置→权限管理→本应用→读取应用列表 改为允许，然后点「刷新」。</string>
+    <string name="pick_one_restore">恢复只能逐个进行，请只勾选一个应用。</string>
+    <string name="nothing_checked">请先勾选应用。</string>
+    <string name="no_backup_found">没有找到该应用的历史备份。</string>
+    <string name="menu_log">查看日志</string>
+    <string name="menu_about">关于</string>
+    <string name="menu_settings">设置</string>
+
+    <string name="sort_title">排序</string>
+    <string name="sort_button">排序</string>
+    <string name="sort_desc">倒序</string>
+    <string name="sort_asc">正序</string>
+    <string name="sort_pin_diff">置顶版本不同的应用</string>
+    <string name="pin_diff_on">版本不同置顶</string>
+
+    <string name="sec_backup">备份</string>
+    <string name="sec_restore">恢复</string>
+    <string name="sec_display">显示</string>
+    <string name="sec_toolbox">备份工具箱</string>
+    <string name="set_format">备份格式</string>
+    <string name="set_level">压缩等级</string>
+    <string name="set_self">备份自身</string>
+    <string name="set_self_hint">备份时把 备份工具箱 的安装包复制到备份目录</string>
+    <string name="set_custom_dir">自定义备份目录</string>
+    <string name="set_custom_dir_hint">关闭时固定用 /storage/emulated/0/BackupToolkit/AppBackup</string>
+    <string name="set_custom_path">备份目录路径</string>
+    <string name="set_icon">备份应用图标</string>
+    <string name="set_compat">兼容模式</string>
+    <string name="set_compat_hint">开启后恢复 APK 改用整文件安装；默认的安装会话方式装不上时才需要开，会影响恢复速度</string>
+    <string name="set_show_time">显示时间</string>
+    <string name="set_reset">重置环境</string>
+    <string name="set_reset_hint">恢复默认设置并重新释放压缩工具，不影响已有归档</string>
+    <string name="level_title">压缩等级1到19</string>
+    <string name="path_title">备份目录路径</string>
+    <string name="path_hint">例如 /data/media/0/BackupToolkit/AppBackup</string>
+    <string name="path_need_absolute">请填写以 / 开头的绝对路径</string>
+    <string name="format_unavailable">（设备上没有可用的 %1$s）</string>
+    <string name="format_probe_failed">未能探测设备压缩能力，按全部可选处理</string>
+    <string name="format_unsupported_toast">该备份格式在本机上不可用</string>
+    <string name="reset_done">已恢复默认设置，下次备份会重新释放压缩工具</string>
+    <string name="settings_title">设置</string>
+    <string name="notif_channel">备份/恢复进度</string>
+    <string name="notif_default">任务进行中，息屏不会中断</string>
+</resources>
