@@ -83,6 +83,19 @@
             android:paddingTop="2dp"
             android:paddingBottom="2dp"
             android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/btn_stop"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:minHeight="34dp"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
+            android:text="@string/stop_job"
+            android:textColor="#D32F2F"
+            android:textSize="12sp"
+            android:visibility="gone" />
     </LinearLayout>
 
     <TextView

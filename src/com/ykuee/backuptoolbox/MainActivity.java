@@ -47,7 +47,7 @@ public final class MainActivity extends Activity {
     private TextView status;
     private EditText search;
     private CheckBox showSystem;
-    private Button btnBackup, btnRestore, btnRefresh, btnSelectAll, btnSort;
+    private Button btnBackup, btnRestore, btnRefresh, btnSelectAll, btnSort, btnStop;
     private ProgressBar progBar;
 
     // 进度状态与日志都住在 JobState（进程级），界面只是它的一个观察者：
@@ -78,6 +78,7 @@ public final class MainActivity extends Activity {
         btnRefresh = (Button) findViewById(R.id.btn_refresh);
         btnSelectAll = (Button) findViewById(R.id.btn_select_all);
         btnSort = (Button) findViewById(R.id.btn_sort);
+        btnStop = (Button) findViewById(R.id.btn_stop);
         ListView list = (ListView) findViewById(R.id.list);
 
         prefs = new Prefs(this);
@@ -101,6 +102,7 @@ public final class MainActivity extends Activity {
         btnRefresh.setOnClickListener(v -> reload());
         btnSelectAll.setOnClickListener(v -> adapter.checkAllShown(!adapter.allShownChecked()));
         btnSort.setOnClickListener(v -> showSortDialog());
+        btnStop.setOnClickListener(v -> confirmStop());
 
         updateSortButton();
         askNotificationPermission();
@@ -383,6 +385,7 @@ public final class MainActivity extends Activity {
             JobState.reset(todo.size(), "已备份");
             int done = 0, fail = 0, empty = 0;
             for (int i = 0; i < todo.size(); i++) {
+                if (JobState.cancelled()) break;
                 AppEntry e = todo.get(i);
                 final int scope = adapter.scopeOf(e.pkg);
                 final String head = "备份 " + (i + 1) + "/" + todo.size() + "：" + e.label
@@ -391,7 +394,9 @@ public final class MainActivity extends Activity {
                 try {
                     Root.Result r = bm.backup(e, scope, JobState::onLine);
                     if (r.ok()) done++;
-                    else if (r.code == 3) {
+                    else if (JobState.cancelled()) {
+                        // 被停止打断的这条不算失败
+                    } else if (r.code == 3) {
                         empty++;
                         appendLog("[skip] " + e.pkg + " 所选范围（"
                                 + BackupManager.scopeName(scope) + "）没有可备份内容");
@@ -400,12 +405,15 @@ public final class MainActivity extends Activity {
                         appendLog("[err] " + e.pkg + " 退出码 " + r.code);
                     }
                 } catch (Exception ex) {
-                    fail++;
-                    appendLog("[err] " + e.pkg + " " + ex);
+                    if (!JobState.cancelled()) {
+                        fail++;
+                        appendLog("[err] " + e.pkg + " " + ex);
+                    }
                 }
                 JobState.finishApp();
             }
-            if (done > 0 && prefs.backupSelf()) {
+            final boolean stopped = JobState.cancelled();
+            if (done > 0 && prefs.backupSelf() && !stopped) {
                 JobState.mark("复制 备份工具箱 安装包…");
                 try {
                     bm.copySelf(JobState::log);
@@ -413,11 +421,16 @@ public final class MainActivity extends Activity {
                     appendLog("[err] 备份自身失败: " + ex);
                 }
             }
-            final String msg = "备份完成：成功 " + done + "，跳过 " + empty + "，失败 " + fail
-                    + " · 共 " + BackupManager.hb(JobState.bytesSum())
-                    + " · 用时 " + JobState.hms(JobState.elapsedMs())
-                    + " · 格式 " + BackupManager.fmt(prefs.format()).ext
-                    + "\n归档目录 " + bm.displayRoot();
+            final String msg = stopped
+                    ? "已停止：本次备份 " + done + " 个应用"
+                            + (fail > 0 ? "，失败 " + fail : "")
+                            + " · 共 " + BackupManager.hb(JobState.bytesSum())
+                            + " · 用时 " + JobState.hms(JobState.elapsedMs())
+                    : "备份完成：成功 " + done + "，跳过 " + empty + "，失败 " + fail
+                            + " · 共 " + BackupManager.hb(JobState.bytesSum())
+                            + " · 用时 " + JobState.hms(JobState.elapsedMs())
+                            + " · 格式 " + BackupManager.fmt(prefs.format()).ext
+                            + "\n归档目录 " + bm.displayRoot();
             // 收尾文案交给 JobState：界面可能已经不在了，等下一个 attach 的人取走
             JobState.end(msg, true);
         });
@@ -531,19 +544,27 @@ public final class MainActivity extends Activity {
             try {
                 Root.Result r = bm.restore(pkg, rec, scope, JobState::onLine);
                 ok = r.ok();
-                appendLog(ok ? "[ok] 恢复完成" : "[err] 恢复失败，退出码 " + r.code);
+                if (!JobState.cancelled()) {
+                    appendLog(ok ? "[ok] 恢复完成" : "[err] 恢复失败，退出码 " + r.code);
+                }
             } catch (Exception e) {
-                appendLog("[err] " + e);
+                if (!JobState.cancelled()) appendLog("[err] " + e);
             }
             JobState.finishApp();
             long b = JobState.bytesSum();
             if (b == 0) b = JobState.doneBytes();
             final String size = BackupManager.hb(b);
             final String took = JobState.hms(JobState.elapsedMs());
-            final String msg = ok
-                    ? "恢复完成：" + pkg + " · " + size + " · 用时 " + took
-                    : "恢复未完成：" + pkg + " · 已处理 " + size
-                            + " · 用时 " + took + " · 详情见菜单「查看日志」";
+            final String msg;
+            if (JobState.cancelled()) {
+                appendLog("[stop] 恢复已停止");
+                msg = "恢复已停止：" + pkg + " · 已处理 " + size + " · 用时 " + took;
+            } else {
+                msg = ok
+                        ? "恢复完成：" + pkg + " · " + size + " · 用时 " + took
+                        : "恢复未完成：" + pkg + " · 已处理 " + size
+                                + " · 用时 " + took + " · 详情见菜单「查看日志」";
+            }
             JobState.end(msg, true);
         });
     }
@@ -843,6 +864,25 @@ public final class MainActivity extends Activity {
         btnRefresh.setEnabled(!busy);
         btnSelectAll.setEnabled(!busy);
         btnSort.setEnabled(!busy);
+        btnStop.setVisibility(job ? View.VISIBLE : View.GONE);
+        btnStop.setEnabled(job && !JobState.cancelled());
+    }
+
+    /** 停止只影响正在跑的任务：已完成的归档逐个落地，当前这个应用半截的 .part 丢弃。 */
+    private void confirmStop() {
+        if (!JobState.isRunning() || JobState.cancelled()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("停止任务")
+                .setMessage("正在打包的这个应用会丢弃半截归档，已完成的备份保留。")
+                .setPositiveButton("停止", (d, w) -> {
+                    if (!JobState.isRunning()) return;   // 弹窗期间任务刚好收尾
+                    JobState.requestCancel();
+                    JobState.mark("正在停止…");
+                    appendLog("[stop] 请求停止，正在终止打包进程");
+                    thread(() -> bm.stop());
+                })
+                .setNegativeButton("继续", null)
+                .show();
     }
 
     private void showStatus(String base) {

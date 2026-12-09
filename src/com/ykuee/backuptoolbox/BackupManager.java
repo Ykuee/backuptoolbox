@@ -41,6 +41,8 @@ public final class BackupManager {
 
     public static final String MEDIA_ROOT = "/data/media/0/BackupToolkit";
     public static final String APP_BACKUP = MEDIA_ROOT + "/AppBackup";
+    /** 正在跑的脚本把自己的 pid 写在这里，停止按钮按这棵树杀。 */
+    static final String PID_FILE = "/data/local/tmp/btk17.pid";
     public static final String SD_ROOT = "/storage/emulated/0/BackupToolkit";
 
     public static final int SCOPE_ALL = 0;
@@ -630,6 +632,22 @@ public final class BackupManager {
 
     // ---------- 备份 ----------
 
+    /**
+     * 请求停止：备份脚本在开头把 pid 写进 PID_FILE，这里连同它的直接子进程
+     * （tar / 压缩器 / 进度探针）一起杀掉。半截 .part 不在这里删——
+     * 下次重跑这个应用时脚本自己会先清掉。
+     */
+    void stop() {
+        try {
+            Root.run("P=$(cat " + PID_FILE + " 2>/dev/null)\n"
+                    + "[ -n \"$P\" ] || exit 0\n"
+                    + "for k in $(pgrep -P \"$P\" 2>/dev/null); do kill -9 \"$k\" 2>/dev/null; done\n"
+                    + "kill -9 \"$P\" 2>/dev/null\n", null, 20);
+        } catch (Exception ignored) {
+            // 杀不掉也不该卡住界面：后台循环看到 cancel 标记一样会收手
+        }
+    }
+
     Root.Result backup(AppEntry e, int scope, Root.LineListener listener)
             throws IOException, InterruptedException {
         long ts = System.currentTimeMillis();
@@ -681,6 +699,7 @@ public final class BackupManager {
         int lvl = f.maxLevel > 0 ? Prefs.clamp(prefs.level(), 1, f.maxLevel) : 1;
         StringBuilder s = new StringBuilder();
         s.append("set -o pipefail\n");
+        s.append("echo $$ > ").append(PID_FILE).append("\n");
         s.append("Z=").append(zstdVar()).append("\n");
         s.append("P=").append(sq(e.pkg)).append("\n");
         s.append("OUT=").append(sq(out)).append("\n");
@@ -701,7 +720,7 @@ public final class BackupManager {
         s.append("rm -f \"$OUT\"/*.part 2>/dev/null\n");
         s.append("N=0\n");
         s.append("GOT=\n");
-        appendWatchers(s);
+        appendWatchers(s, probeProc(f.ext));
         // 分母先全部报出来：设备上的 mksh 只有 32 位算术，字节数一律交给 Java 累加
         if (has(parts, "apk")) {
             s.append("A=$(ST");
@@ -727,19 +746,23 @@ public final class BackupManager {
             s.append("LVLF=$LVL; LVL=1\n");
             s.append("tar --selinux -c -C ").append(sq(e.apkDir));
             for (String n : e.apkNames) s.append(' ').append(sq(n));
-            s.append(" | CMP > \"$A.part\";");
-            s.append(" LVL=$LVLF; UNWATCH; echo \"[bk] END apk\"\n");
-            s.append("VQ apk \"$A.part\"\n");
-            s.append("N=1; GOT=\"$GOT apk\"\n");
+            s.append(" | CMP > \"$A.part\"; TRC=$?\n");
+            s.append("if [ \"$TRC\" = 139 ]; then rm -f \"$A.part\"; tar -c -C ")
+                    .append(sq(e.apkDir));
+            for (String n : e.apkNames) s.append(' ').append(sq(n));
+            s.append(" | CMP > \"$A.part\"; TRC=$?; fi\n");
+            s.append("LVL=$LVLF; UNWATCH; echo \"[bk] END apk\"\n");
+            s.append("case $TRC in 0|1) VQ apk \"$A.part\"; N=1; GOT=\"$GOT apk\";;")
+                    .append(" *) echo \"[bk] FAIL apk\"; rm -f \"$A.part\"; exit 1;; esac\n");
         }
 
         if (has(parts, "data")) {
-            appendPart(s, "data", "/data/data", true, f, "内部数据");
-            appendPart(s, "user_de", "/data/user_de/0", true, f, "DE 数据");
+            appendPart(s, "data", "/data/data", "内部数据");
+            appendPart(s, "user_de", "/data/user_de/0", "DE 数据");
         }
         if (has(parts, "user")) {
-            appendPart(s, "user", "/data/media/0/Android/data", true, f, "外部数据");
-            appendPart(s, "apk_obb", "/data/media/0/Android/obb", true, f, "obb");
+            appendPart(s, "user", "/data/media/0/Android/data", "外部数据");
+            appendPart(s, "apk_obb", "/data/media/0/Android/obb", "obb");
         }
 
         // 所选范围一个归档都没产出时不要写 BackupInfo，否则会留下空记录。
@@ -760,19 +783,11 @@ public final class BackupManager {
      * 每段归档写完都复验一次：toybox tar 在 /data/data 下偶发段错误，
      * 静默留下半截归档比直接失败危险得多。
      */
-    private void appendPart(StringBuilder s, String tag, String base, boolean selinux,
-                            Fmt f, String label) {
+    private void appendPart(StringBuilder s, String tag, String base, String label) {
         s.append("if [ -d ").append(sq(base)).append("/$P ]; then")
                 .append(" echo \"[bk] ").append(tag).append("\";")
                 .append(' ').append(mark("bk", label)).append(";")
-                .append(" A=\"$OUT/$TS-").append(tag).append(f.ext).append("\";")
-                .append(" WATCH ").append(probeProc(f.ext)).append(" '[bk]' ").append(tag).append(";")
-                .append(" tar ").append(selinux ? "--selinux " : "").append("-c -C ")
-                .append(sq(base)).append(" --exclude=\"$P/lib\" \"$P\"")
-                .append(" | CMP > \"$A.part\";")
-                .append(" UNWATCH; echo \"[bk] END ").append(tag).append("\";")
-                .append(" VQ ").append(tag).append(" \"$A.part\";")
-                .append(" N=1; GOT=\"$GOT ").append(tag).append("\";")
+                .append(" MK ").append(tag).append(' ').append(sq(base))
                 // 目录看不见通常意味着命名空间或权限出了问题，不能当成「没有数据」静默略过
                 .append(" else echo \"[bk] SKIP ").append(tag).append("（看不到 ")
                 .append(base).append("/$P）\"; fi\n");
@@ -786,7 +801,7 @@ public final class BackupManager {
      * 间隔取 1 秒是因为恢复一个段常常只有几秒，2 秒只能采到一两个点，速度永远算不出来。
      * 后台子进程必须 </dev/null：脚本本身从 stdin 灌进来，抢读会吃掉后面的命令。
      */
-    private static void appendWatchers(StringBuilder s) {
+    private static void appendWatchers(StringBuilder s, String probe) {
         // mksh 不接受 echo "… $(f "x")" 这种嵌套引号，取数一律先落到变量再打印
         s.append("SZ() { R=$(du -sb \"$1\" 2>/dev/null | cut -f1); [ -n \"$R\" ] || R=0; echo \"$R\"; }\n");
         s.append("ST() { for p in \"$@\"; do R=$(stat -c %s \"$p\" 2>/dev/null);")
@@ -808,6 +823,20 @@ public final class BackupManager {
         // 界面上的段进度不用等复验。
         s.append("V_apk= V_data= V_user_de= V_user= V_apk_obb=\n");
         s.append("VQ() { VRF \"$2\" & eval \"V_$1=\\$!\"; }\n");
+        // 一段打包：tar 被信号打死（如 toybox 偶发 SIGSEGV）会留下「成员数>0」的
+        // 半截归档，光靠 VRF 判不出来，所以先看管道退出码：0/1（1 是 socket/fifo
+        // 的抱怨）都算正常，SIGSEGV(139) 去掉 --selinux 重打一次，其它一律判失败。
+        if (probe != null) {
+            s.append("MK() { A=\"$OUT/$TS-$1$EXT\"; WATCH ").append(probe)
+                    .append(" '[bk]' \"$1\";");
+            s.append(" tar --selinux -c -C \"$2\" --exclude=\"$P/lib\" \"$P\" | CMP > \"$A.part\"; TRC=$?;");
+            s.append(" if [ \"$TRC\" = 139 ]; then rm -f \"$A.part\";")
+                    .append(" echo \"[bk] MARK 重试 $1（tar 段错误，不带 selinux）\";")
+                    .append(" tar -c -C \"$2\" --exclude=\"$P/lib\" \"$P\" | CMP > \"$A.part\"; TRC=$?; fi;");
+            s.append(" UNWATCH; echo \"[bk] END $1\";");
+            s.append(" case $TRC in 0|1) VQ \"$1\" \"$A.part\"; N=1; GOT=\"$GOT $1\";;")
+                    .append(" *) echo \"[bk] FAIL $1\"; rm -f \"$A.part\"; exit 1;; esac; }\n");
+        }
         s.append("FIN() { for t in apk data user_de user apk_obb; do")
                 .append(" eval \"q=\\$V_$t\"; [ -n \"$q\" ] || continue;")
                 .append(" if wait \"$q\" && mv -f \"$OUT/$TS-$t$EXT.part\" \"$OUT/$TS-$t$EXT\"; then :;")
@@ -843,6 +872,7 @@ public final class BackupManager {
         String dir = appBackup() + "/" + pkg;
         StringBuilder s = new StringBuilder();
         s.append("set -o pipefail\n");
+        s.append("echo $$ > ").append(PID_FILE).append("\n");
         s.append("Z=").append(zstdVar()).append("\n");
         s.append("P=").append(sq(pkg)).append("\n");
         s.append("SRC=").append(sq(dir)).append("\n");
@@ -856,7 +886,7 @@ public final class BackupManager {
         s.append(" *.tar.lz4) lz4 -dc \"$1\";;\n");
         s.append(" *) cat \"$1\";;\n");
         s.append("esac; }\n");
-        appendWatchers(s);
+        appendWatchers(s, null);
 
         String apkFile = rec.file("apk");
         // 恢复的分母就是归档自身大小，精确且几乎零成本；全部在动手前报完，

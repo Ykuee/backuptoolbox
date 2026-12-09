@@ -48,6 +48,7 @@ final class JobState {
     private static Listener listener;
 
     private static boolean running;
+    private static boolean cancel;
     private static boolean needReload;
     private static String finishText;
     private static String head = "", phase = "", verb = "已处理";
@@ -64,6 +65,19 @@ final class JobState {
     static boolean isRunning() {
         synchronized (LOCK) {
             return running;
+        }
+    }
+
+    /** 用户点了停止：后台循环在应用之间看这个标记收手，正在打包的那个靠杀进程树中断。 */
+    static void requestCancel() {
+        synchronized (LOCK) {
+            cancel = true;
+        }
+    }
+
+    static boolean cancelled() {
+        synchronized (LOCK) {
+            return cancel;
         }
     }
 
@@ -118,6 +132,7 @@ final class JobState {
     static void reset(int n, String v) {
         synchronized (LOCK) {
             running = true;
+            cancel = false;
             needReload = false;
             finishText = null;
             count = n;
