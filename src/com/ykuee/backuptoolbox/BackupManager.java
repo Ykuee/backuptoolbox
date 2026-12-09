@@ -411,7 +411,7 @@ public final class BackupManager {
                 if (best == 0) best = newestFile;
             }
         } catch (Exception ignored) {}
-        return new Summary(pkg, best, versionName, versionCode, total);
+        return new Summary(pkg, best, name, versionName, versionCode, total);
     }
 
     // ---------- 清理历史备份 ----------
@@ -538,14 +538,18 @@ public final class BackupManager {
     public static final class Summary {
         public final String pkg;
         public final long time;
+        /** 备份时记录的应用名，应用已卸载时拿它当列表标题。 */
+        public final String name;
         public final String versionName;
         public final long versionCode;
         /** 这个应用在备份目录里占用的磁盘字节数（所有记录相加）。 */
         public final long bytes;
 
-        Summary(String pkg, long time, String versionName, long versionCode, long bytes) {
+        Summary(String pkg, long time, String name, String versionName, long versionCode,
+                long bytes) {
             this.pkg = pkg;
             this.time = time;
+            this.name = name;
             this.versionName = versionName;
             this.versionCode = versionCode;
             this.bytes = bytes;

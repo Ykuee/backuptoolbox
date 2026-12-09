@@ -222,10 +222,22 @@ public final class MainActivity extends Activity {
                 return;
             }
             final Map<String, BackupManager.Summary> backed = rooted ? bm.backupSummaries() : null;
-            appendLog("[list] " + next.size() + " 项，含系统应用=" + withSystem);
+            // 已卸载但留有备份的应用也要列出来，否则那批归档在界面上就没有恢复入口
+            final List<AppEntry> merged = new ArrayList<>(next);
+            if (backed != null) {
+                Set<String> have = new HashSet<>();
+                for (AppEntry e : next) have.add(e.pkg);
+                for (BackupManager.Summary sm : backed.values()) {
+                    if (have.contains(sm.pkg)) continue;
+                    merged.add(new AppEntry(sm.pkg, sm.name, sm.versionName, sm.versionCode));
+                }
+            }
+            final int goneCount = merged.size() - next.size();
+            appendLog("[list] " + next.size() + " 项，含系统应用=" + withSystem
+                    + (goneCount > 0 ? "，另有 " + goneCount + " 个已卸载应用的备份" : ""));
             runOnUiThread(() -> {
                 all.clear();
-                all.addAll(next);
+                all.addAll(merged);
                 applyFilter();
                 if (backed != null) adapter.markBackups(backed);
                 if (next.size() <= 2) {
@@ -234,7 +246,8 @@ public final class MainActivity extends Activity {
                 } else {
                     String done = pendingStatus;
                     pendingStatus = null;
-                    setBusy(false, done != null ? done : next.size() + " 个应用");
+                    setBusy(false, done != null ? done : next.size() + " 个应用"
+                            + (goneCount > 0 ? " · 已卸载 " + goneCount + " 个有备份" : ""));
                 }
             });
         });

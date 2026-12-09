@@ -31,6 +31,8 @@ public final class AppEntry {
     public final String sourceDir;
     public final String apkDir;
     public final List<String> apkNames;
+    /** false 表示本机已经卸载、只剩备份可以恢复。 */
+    public final boolean installed;
 
     AppEntry(PackageInfo pi, PackageManager pm) {
         ApplicationInfo ai = pi.applicationInfo;
@@ -42,6 +44,7 @@ public final class AppEntry {
         this.firstInstall = pi.firstInstallTime;
         this.lastUpdate = pi.lastUpdateTime;
         this.sourceDir = ai == null ? null : ai.sourceDir;
+        this.installed = true;
         String dir = null;
         List<String> names = new ArrayList<>();
         if (sourceDir != null && sourceDir.endsWith(".apk")) {
@@ -63,12 +66,31 @@ public final class AppEntry {
         this.apkNames = names;
     }
 
+    /** 已卸载但备份还在：版本号取自备份记录，只用于列出与恢复。 */
+    AppEntry(String pkg, String label, String versionName, long versionCode) {
+        this.pkg = pkg;
+        this.label = label == null || label.isEmpty() ? pkg : label;
+        this.versionName = versionName == null ? "" : versionName;
+        this.versionCode = versionCode;
+        this.system = false;
+        this.firstInstall = 0;
+        this.lastUpdate = 0;
+        this.sourceDir = null;
+        this.apkDir = null;
+        this.apkNames = new ArrayList<>();
+        this.installed = false;
+    }
+
     public boolean backupable() {
         return apkDir != null && !apkNames.isEmpty();
     }
 
     public String subtitle() {
-        return versionName + " (" + versionCode + ")\n" + pkg;
+        String v = versionName.isEmpty()
+                ? (versionCode > 0 ? Long.toString(versionCode) : "有备份")
+                : versionName + " (" + versionCode + ")";
+        // 行内副标题实际只显示得下第一行，所以「已卸载」要放在版本前面
+        return (installed ? v : "已卸载 · " + v) + "\n" + pkg;
     }
 
     static List<AppEntry> load(PackageManager pm, boolean includeSystem) {
