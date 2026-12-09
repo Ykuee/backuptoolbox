@@ -85,7 +85,7 @@ public final class MainActivity extends Activity {
         adapter = new AppAdapter(this);
         adapter.setOnChanged(this::updateSelectionBar);
         list.setAdapter(adapter);
-        list.setOnItemClickListener((p, v, pos, id) -> adapter.toggle(adapter.getItem(pos).pkg));
+        list.setOnItemClickListener((p, v, pos, id) -> showHistory(adapter.getItem(pos)));
 
         bm = new BackupManager(this);
 
@@ -454,18 +454,45 @@ public final class MainActivity extends Activity {
                     confirmRestore(pkg, recs.get(0));
                     return;
                 }
-                CharSequence[] labels = new CharSequence[recs.size()];
-                for (int i = 0; i < recs.size(); i++) {
-                    BackupManager.Record r = recs.get(i);
-                    labels[i] = r.label() + "\n含：" + r.partsLabel() + " · " + r.sizeLabel();
-                }
-                new AlertDialog.Builder(this)
-                        .setTitle("选择备份版本")
-                        .setItems(labels, (d, which) -> confirmRestore(pkg, recs.get(which)))
-                        .setNegativeButton("取消", null)
-                        .show();
+                pickRecord(pkg, "选择备份版本", recs);
             });
         });
+    }
+
+    /** 点一行应用：列出它的全部历史备份（时间、版本、含哪些段、体积），点一条就恢复成那个版本。 */
+    private void showHistory(final AppEntry e) {
+        if (busy) return;
+        if (!rooted) {
+            toast(getString(R.string.no_root));
+            return;
+        }
+        final String prev = statusBase;
+        setBusy(true, "读取「" + e.label + "」的历史备份…");
+        thread(() -> {
+            final List<BackupManager.Record> recs = bm.listBackups(e.pkg);
+            runOnUiThread(() -> {
+                setBusy(false, prev);
+                if (recs.isEmpty()) {
+                    toast(getString(R.string.no_backup_found));
+                    return;
+                }
+                pickRecord(e.pkg, e.label + " 的历史备份", recs);
+            });
+        });
+    }
+
+    private void pickRecord(final String pkg, String title,
+                            final List<BackupManager.Record> recs) {
+        CharSequence[] labels = new CharSequence[recs.size()];
+        for (int i = 0; i < recs.size(); i++) {
+            BackupManager.Record r = recs.get(i);
+            labels[i] = r.label() + "\n含：" + r.partsLabel() + " · " + r.sizeLabel();
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setItems(labels, (d, which) -> confirmRestore(pkg, recs.get(which)))
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     private void confirmRestore(final String pkg, final BackupManager.Record rec) {

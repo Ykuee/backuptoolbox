@@ -124,7 +124,9 @@ public final class AppAdapter extends BaseAdapter {
         notifyDataSetChanged();
     }
 
-    /** 整行点击即勾选，CheckBox 本身不可点。 */
+    /**
+     * 勾选框独立响应；行内其它区域的点击留给主界面（看这个应用的历史备份）。
+     */
     void toggle(String pkg) {
         if (locked) return;
         if (checked.contains(pkg)) checked.remove(pkg);
@@ -171,6 +173,7 @@ public final class AppAdapter extends BaseAdapter {
 
         box.setChecked(checked.contains(e.pkg));
         box.setEnabled(!locked);
+        box.setOnClickListener(x -> toggle(e.pkg));
 
         name.setText(e.label);
         sub.setText(e.subtitle());
