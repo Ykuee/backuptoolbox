@@ -514,18 +514,22 @@ public final class BackupManager {
             s.append("rm -f ").append(sq(dir)).append("/").append(ts).append("-*\n");
         }
         JSONObject rest = ab.prune(drop);
-        if (rest == null) {
-            s.append("rm -f ").append(sq(dir + "/!BackupInfo!" + ab.pkg + ".json")).append("\n")
-                    .append("rm -f ").append(sq(dir + "/!icon!" + ab.pkg)).append("\n")
-                    .append("rmdir ").append(sq(dir)).append("\n");
-        } else {
+        if (rest != null) {
             File f = new File(ctx.getCacheDir(), "info.json");
             try (FileOutputStream os = new FileOutputStream(f)) {
                 os.write(rest.toString().getBytes("UTF-8"));
             }
             s.append("cp ").append(sq(f.getAbsolutePath())).append(" ")
                     .append(sq(dir + "/!BackupInfo!" + ab.pkg + ".json")).append("\n");
+        } else if (drop.size() >= ab.byTs.size()) {
+            // 记录确实删空了才连索引、图标、空目录一起清；rmdir 留不住就随它，
+            // 目录里可能还有别人的东西，不能因此把整个应用判成清理失败。
+            s.append("rm -f ").append(sq(dir + "/!BackupInfo!" + ab.pkg + ".json")).append("\n")
+                    .append("rm -f ").append(sq(dir + "/!icon!" + ab.pkg)).append("\n")
+                    .append("rmdir ").append(sq(dir)).append(" 2>/dev/null; true\n");
         }
+        // 索引本来就缺失或与归档对不上、但归档还有剩：不动索引与图标，
+        // 列表那边按文件时间戳兜底照样能显示
         return Root.run(s.toString(), null, 60);
     }
 
@@ -681,6 +685,7 @@ public final class BackupManager {
         s.append("P=").append(sq(e.pkg)).append("\n");
         s.append("OUT=").append(sq(out)).append("\n");
         s.append("TS=").append(ts).append("\n");
+        s.append("EXT=").append(f.ext).append("\n");
         s.append("LVL=").append(lvl).append("\n");
         // 压缩封成函数，段与段之间只换文件名
         s.append("CMP() { ").append(f.compress).append("; }\n");
@@ -718,12 +723,13 @@ public final class BackupManager {
             s.append("A=\"$OUT/$TS-apk").append(f.ext).append("\"\n");
             s.append(mark("bk", "打包安装包")).append("\n");
             s.append("WATCH ").append(probeProc(f.ext)).append(" '[bk]' apk\n");
+            // APK 本身就是 zip，再拿 -9 压一遍只是白烧 CPU，体积几乎不变
+            s.append("LVLF=$LVL; LVL=1\n");
             s.append("tar --selinux -c -C ").append(sq(e.apkDir));
             for (String n : e.apkNames) s.append(' ').append(sq(n));
             s.append(" | CMP > \"$A.part\";");
-            s.append(" VRF \"$A.part\" && mv -f \"$A.part\" \"$A\"");
-            s.append(" || { UNWATCH; echo \"[bk] FAIL apk\"; rm -f \"$A.part\"; exit 1; };\n");
-            s.append("UNWATCH; echo \"[bk] END apk\"\n");
+            s.append(" LVL=$LVLF; UNWATCH; echo \"[bk] END apk\"\n");
+            s.append("VQ apk \"$A.part\"\n");
             s.append("N=1; GOT=\"$GOT apk\"\n");
         }
 
@@ -738,6 +744,8 @@ public final class BackupManager {
 
         // 所选范围一个归档都没产出时不要写 BackupInfo，否则会留下空记录。
         s.append("[ \"$N\" -gt 0 ] || { echo \"[bk] EMPTY $P\"; exit 3; }\n");
+        s.append(mark("bk", "复验归档")).append("\n");
+        s.append("FIN\n");
         s.append(mark("bk", "写备份记录")).append("\n");
         if (icon != null) {
             s.append("cp ").append(sq(icon.getAbsolutePath())).append(" \"$OUT/!icon!$P\"\n");
@@ -762,10 +770,8 @@ public final class BackupManager {
                 .append(" tar ").append(selinux ? "--selinux " : "").append("-c -C ")
                 .append(sq(base)).append(" --exclude=\"$P/lib\" \"$P\"")
                 .append(" | CMP > \"$A.part\";")
-                .append(" VRF \"$A.part\" && mv -f \"$A.part\" \"$A\"")
-                .append(" || { UNWATCH; echo \"[bk] FAIL ").append(tag)
-                .append("\"; rm -f \"$A.part\"; exit 1; };")
                 .append(" UNWATCH; echo \"[bk] END ").append(tag).append("\";")
+                .append(" VQ ").append(tag).append(" \"$A.part\";")
                 .append(" N=1; GOT=\"$GOT ").append(tag).append("\";")
                 // 目录看不见通常意味着命名空间或权限出了问题，不能当成「没有数据」静默略过
                 .append(" else echo \"[bk] SKIP ").append(tag).append("（看不到 ")
@@ -797,6 +803,16 @@ public final class BackupManager {
                 .append(" done ) < /dev/null & WPID=$!; }\n");
         s.append("UNWATCH() { [ -n \"$WPID\" ] && { kill \"$WPID\" 2>/dev/null;")
                 .append(" wait \"$WPID\" 2>/dev/null; }; WPID=; }\n");
+        // 复验推迟到全部段打包完之后并行做：几段同时解压校验，墙钟只按最慢的一段算，
+        // 而不是逐段串行「打包→解压全量过一遍」。段的 END 在打包完时就发出去，
+        // 界面上的段进度不用等复验。
+        s.append("V_apk= V_data= V_user_de= V_user= V_apk_obb=\n");
+        s.append("VQ() { VRF \"$2\" & eval \"V_$1=\\$!\"; }\n");
+        s.append("FIN() { for t in apk data user_de user apk_obb; do")
+                .append(" eval \"q=\\$V_$t\"; [ -n \"$q\" ] || continue;")
+                .append(" if wait \"$q\" && mv -f \"$OUT/$TS-$t$EXT.part\" \"$OUT/$TS-$t$EXT\"; then :;")
+                .append(" else rm -f \"$OUT/$TS-$t$EXT.part\"; echo \"[bk] FAIL $t\"; exit 1; fi;")
+                .append(" done; }\n");
     }
 
     /** 当前在做什么，直接进界面文案；比百分比更能解释进度条为什么停住。 */
