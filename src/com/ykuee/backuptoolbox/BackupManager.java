@@ -14,12 +14,15 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -312,13 +315,14 @@ public final class BackupManager {
 
     // ---------- 读取已有备份 ----------
 
-    /** 已有备份的应用及其最新一条备份的版本、日期与磁盘占用，用于列表打标。 */
-    Map<String, Summary> backupSummaries() {
-        Map<String, Summary> out = new HashMap<>();
-        // 每条记录的大小在设备上用 awk 累加：mksh 的 $(( )) 是 32 位的，
-        // 单个大归档就能溢出，awk 用双精度浮点，2^53 以内是精确的。
-        // B 行的键本身就是「有哪些时间戳真的落了归档」，不用再单独列一次文件名。
-        String script = "R=" + sq(appBackup()) + "\n"
+    /**
+     * 遍历备份根目录：每个应用一段，# 行是包名，J 行是索引原文，
+     * B 行是「时间戳:字节」全表。
+     * 大小必须在设备上用 awk 累加：mksh 的 $(( )) 是 32 位的，
+     * 单个大归档就能溢出，awk 用双精度浮点，2^53 以内是精确的。
+     */
+    private String scanScript() {
+        return "R=" + sq(appBackup()) + "\n"
                 + "[ -d \"$R\" ] || exit 0\n"
                 + "BZ() { printf B; stat -c '%s|%n' \"$1\"* 2>/dev/null | awk -F'|' "
                 + "'{ t=$2; sub(/^.*\\//, \"\", t); sub(/-.*/, \"\", t);"
@@ -331,8 +335,13 @@ public final class BackupManager {
                 + "  echo \"J$(cat \"$d!BackupInfo!$p.json\" 2>/dev/null | tr -d '\\n\\r')\"\n"
                 + "  BZ \"$d\"\n"
                 + "done\n";
+    }
+
+    /** 已有备份的应用及其最新一条备份的版本、日期与磁盘占用，用于列表打标。 */
+    Map<String, Summary> backupSummaries() {
+        Map<String, Summary> out = new HashMap<>();
         try {
-            Root.Result r = Root.run(script, null, 60);
+            Root.Result r = Root.run(scanScript(), null, 60);
             String pkg = null;
             String json = "";
             for (String raw : r.out.split("\n")) {
@@ -401,6 +410,123 @@ public final class BackupManager {
             }
         } catch (Exception ignored) {}
         return new Summary(pkg, best, versionName, versionCode, total);
+    }
+
+    // ---------- 清理历史备份 ----------
+
+    /** 清理用：一个应用的全部备份记录（时间戳→占用字节）与索引原文。 */
+    static final class AppBackups {
+
+        final String pkg;
+        final String json;
+        /** 时间戳升序。 */
+        final TreeMap<Long, Long> byTs = new TreeMap<>();
+
+        AppBackups(String pkg, String json) {
+            this.pkg = pkg;
+            this.json = json;
+        }
+
+        /** 旧到新。 */
+        List<Long> times() {
+            return new ArrayList<>(byTs.keySet());
+        }
+
+        long bytesOf(Collection<Long> ts) {
+            long t = 0;
+            for (Long k : ts) {
+                Long v = byTs.get(k);
+                if (v != null) t += v;
+            }
+            return t;
+        }
+
+        /**
+         * 去掉这些时间戳后的索引；一条不剩时返回 null（调用方连索引与图标一起删）。
+         * 顺带丢掉「索引里有、归档已经没了」的死条目——它们在界面上本来就不显示。
+         */
+        JSONObject prune(Collection<Long> drop) {
+            JSONObject o;
+            try {
+                o = new JSONObject(json);
+                JSONArray arr = o.optJSONArray("backupList");
+                JSONArray keep = new JSONArray();
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject r = arr.optJSONObject(i);
+                        if (r == null) continue;
+                        long t = r.optLong("backupTime", 0);
+                        if (drop.contains(t) || !byTs.containsKey(t)) continue;
+                        keep.put(r);
+                    }
+                }
+                if (keep.length() == 0) return null;
+                o.put("backupList", keep);
+            } catch (Exception e) {
+                return null;
+            }
+            return o;
+        }
+    }
+
+    /** 每个应用的全部备份记录，给清理功能算账：哪些该删、删了能空出多少。 */
+    Map<String, AppBackups> scanBackups() {
+        Map<String, AppBackups> out = new LinkedHashMap<>();
+        try {
+            Root.Result r = Root.run(scanScript(), null, 60);
+            String pkg = null;
+            String json = "";
+            for (String raw : r.out.split("\n")) {
+                String line = raw.trim();
+                if (line.isEmpty()) continue;
+                char k = line.charAt(0);
+                if (k == '#') {
+                    pkg = line.substring(1);
+                    json = "";
+                } else if (k == 'J' && pkg != null) {
+                    json = line.substring(1);
+                } else if (k == 'B' && pkg != null) {
+                    AppBackups ab = new AppBackups(pkg, json);
+                    ab.byTs.putAll(parseSizes(line.substring(1)));
+                    out.put(pkg, ab);
+                    pkg = null;
+                }
+            }
+        } catch (Exception ignored) {}
+        return out;
+    }
+
+    /**
+     * 删掉一个应用里指定的若干条备份，并同步改写索引；
+     * 索引一条不剩时连索引、图标和空目录一起清掉。
+     * wholeDir 给已卸载的应用用：整个目录都是我们的残留，直接移除。
+     */
+    Root.Result deleteRecords(AppBackups ab, Collection<Long> drop, boolean wholeDir)
+            throws IOException, InterruptedException {
+        String dir = appBackup() + "/" + ab.pkg;
+        StringBuilder s = new StringBuilder();
+        if (wholeDir) {
+            s.append("rm -rf ").append(sq(dir)).append("\n");
+            return Root.run(s.toString(), null, 60);
+        }
+        for (Long ts : drop) {
+            // 同一条记录的 apk/data/user* 共用一个时间戳前缀，.part 残片也一并带走
+            s.append("rm -f ").append(sq(dir)).append("/").append(ts).append("-*\n");
+        }
+        JSONObject rest = ab.prune(drop);
+        if (rest == null) {
+            s.append("rm -f ").append(sq(dir + "/!BackupInfo!" + ab.pkg + ".json")).append("\n")
+                    .append("rm -f ").append(sq(dir + "/!icon!" + ab.pkg)).append("\n")
+                    .append("rmdir ").append(sq(dir)).append("\n");
+        } else {
+            File f = new File(ctx.getCacheDir(), "info.json");
+            try (FileOutputStream os = new FileOutputStream(f)) {
+                os.write(rest.toString().getBytes("UTF-8"));
+            }
+            s.append("cp ").append(sq(f.getAbsolutePath())).append(" ")
+                    .append(sq(dir + "/!BackupInfo!" + ab.pkg + ".json")).append("\n");
+        }
+        return Root.run(s.toString(), null, 60);
     }
 
     public static final class Summary {

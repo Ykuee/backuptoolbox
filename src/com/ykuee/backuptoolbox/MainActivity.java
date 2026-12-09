@@ -8,8 +8,10 @@ import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
@@ -29,6 +31,7 @@ import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -518,6 +521,192 @@ public final class MainActivity extends Activity {
         });
     }
 
+    // ---------- 清理历史备份 ----------
+
+    /**
+     * 规则式清理：每个应用保留最近 N 次，另可整删已卸载应用的残留。
+     * 先扫一遍把「要删几条、能空出多少」算给用户看，确认后才动文件。
+     */
+    private void showCleanupDialog() {
+        if (busy) return;
+        if (!rooted) {
+            toast(getString(R.string.no_root));
+            return;
+        }
+        final String prev = statusBase;
+        setBusy(true, "统计历史备份…");
+        thread(() -> {
+            final Map<String, BackupManager.AppBackups> scan = bm.scanBackups();
+            final Set<String> gone = new HashSet<>();
+            for (String p : scan.keySet()) {
+                try {
+                    getPackageManager().getPackageInfo(p, 0);
+                } catch (Exception e) {
+                    gone.add(p);   // 包已经不在了，目录里只剩备份残留
+                }
+            }
+            runOnUiThread(() -> {
+                setBusy(false, prev);
+                if (scan.isEmpty()) {
+                    toast("备份目录里没有可清理的备份");
+                    return;
+                }
+                buildCleanupDialog(scan, gone);
+            });
+        });
+    }
+
+    private void buildCleanupDialog(final Map<String, BackupManager.AppBackups> scan,
+                                    final Set<String> gone) {
+        final int pad = (int) (12 * getResources().getDisplayMetrics().density);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad, pad, 0);
+
+        TextView intro = new TextView(this);
+        intro.setText("每个应用只保留最近的若干次备份，更早的删除。删掉之后无法找回。");
+        box.addView(intro);
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, pad / 2, 0, 0);
+        TextView lead = new TextView(this);
+        lead.setText("每个应用保留最近");
+        row.addView(lead);
+        final EditText num = new EditText(this);
+        num.setInputType(InputType.TYPE_CLASS_NUMBER);
+        num.setText("1");
+        num.setSelectAllOnFocus(true);
+        num.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                (int) (56 * getResources().getDisplayMetrics().density),
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(pad / 2, 0, pad / 2, 0);
+        row.addView(num, lp);
+        TextView tail = new TextView(this);
+        tail.setText("次备份");
+        row.addView(tail);
+        box.addView(row);
+
+        final CheckBox orphan = new CheckBox(this);
+        orphan.setText("删除已卸载应用的备份（" + gone.size() + " 个）");
+        orphan.setChecked(!gone.isEmpty());
+        orphan.setEnabled(!gone.isEmpty());
+        box.addView(orphan);
+
+        final TextView preview = new TextView(this);
+        preview.setPadding(0, pad / 2, 0, 0);
+        box.addView(preview);
+
+        final Runnable recalc = () -> {
+            long[] plan = cleanupPlan(scan, gone, keepOf(num), orphan.isChecked());
+            preview.setText(plan[0] == 0
+                    ? "当前设置下没有可清理的备份"
+                    : "将删除 " + plan[0] + " 条记录 · 释放约 " + BackupManager.hb(plan[1]));
+        };
+        num.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
+            @Override public void onTextChanged(CharSequence s, int a, int b, int c) { recalc.run(); }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        orphan.setOnCheckedChangeListener((v, on) -> recalc.run());
+        recalc.run();
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("清理历史备份")
+                .setView(box)
+                .setPositiveButton("开始清理", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dlg.setOnShowListener(x -> dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    long[] plan = cleanupPlan(scan, gone, keepOf(num), orphan.isChecked());
+                    if (plan[0] == 0) {
+                        toast("没有可清理的备份");
+                        return;
+                    }
+                    dlg.dismiss();
+                    doCleanup(scan, gone, keepOf(num), orphan.isChecked());
+                }));
+        dlg.show();
+    }
+
+    private static int keepOf(EditText num) {
+        int v;
+        try {
+            v = Integer.parseInt(num.getText().toString().trim());
+        } catch (NumberFormatException e) {
+            v = 1;
+        }
+        return Prefs.clamp(v, 1, 99);
+    }
+
+    /** [0]=要删的记录条数，[1]=预计释放的字节数。 */
+    private long[] cleanupPlan(Map<String, BackupManager.AppBackups> scan, Set<String> gone,
+                               int keep, boolean dropGone) {
+        long recs = 0;
+        long bytes = 0;
+        for (BackupManager.AppBackups ab : scan.values()) {
+            if (dropGone && gone.contains(ab.pkg)) {
+                recs += ab.byTs.size();
+                bytes += ab.bytesOf(ab.byTs.keySet());
+                continue;
+            }
+            List<Long> ts = ab.times();
+            for (int i = 0; i < ts.size() - keep; i++) {
+                recs++;
+                Long b = ab.byTs.get(ts.get(i));
+                if (b != null) bytes += b;
+            }
+        }
+        return new long[]{recs, bytes};
+    }
+
+    private void doCleanup(final Map<String, BackupManager.AppBackups> scan,
+                           final Set<String> gone, final int keep, final boolean dropGone) {
+        setBusy(true, "正在清理…");
+        thread(() -> {
+            long freed = 0;
+            int recs = 0;
+            int fail = 0;
+            for (BackupManager.AppBackups ab : scan.values()) {
+                boolean whole = dropGone && gone.contains(ab.pkg);
+                List<Long> drop = new ArrayList<>();
+                if (whole) {
+                    drop.addAll(ab.byTs.keySet());
+                } else {
+                    List<Long> ts = ab.times();
+                    for (int i = 0; i < ts.size() - keep; i++) drop.add(ts.get(i));
+                }
+                if (drop.isEmpty()) continue;
+                try {
+                    Root.Result r = bm.deleteRecords(ab, drop, whole);
+                    if (!r.ok()) {
+                        fail++;
+                        appendLog("[err] 清理 " + ab.pkg + " 退出码 " + r.code);
+                        continue;
+                    }
+                    recs += drop.size();
+                    freed += ab.bytesOf(drop);
+                } catch (Exception e) {
+                    fail++;
+                    appendLog("[err] 清理 " + ab.pkg + " 失败: " + e);
+                }
+            }
+            final String msg = "已清理 " + recs + " 条备份 · 释放 " + BackupManager.hb(freed)
+                    + (fail > 0 ? " · " + fail + " 个应用失败，详见日志" : "");
+            appendLog("[clean] " + msg);
+            final Map<String, BackupManager.Summary> backed = bm.backupSummaries();
+            runOnUiThread(() -> {
+                adapter.markBackups(backed);
+                applyFilter();
+                setBusy(false, msg);
+                toast(msg);
+            });
+        });
+    }
+
     private void reload() {
         if (busy) return;
         checkRootThenLoad();
@@ -528,6 +717,7 @@ public final class MainActivity extends Activity {
     @Override
     public boolean onCreateOptionsMenu(Menu menu) {
         menu.add(0, 1, 0, R.string.menu_log);
+        menu.add(0, 4, 0, R.string.menu_cleanup);
         menu.add(0, 3, 0, R.string.menu_settings);
         menu.add(0, 2, 0, R.string.menu_about);
         return true;
@@ -536,6 +726,10 @@ public final class MainActivity extends Activity {
     @Override
     public boolean onOptionsItemSelected(MenuItem item) {
         int id = item.getItemId();
+        if (id == 4) {
+            showCleanupDialog();
+            return true;
+        }
         if (id == 1) {
             String text = JobState.logText();
             TextView tv = new TextView(this);

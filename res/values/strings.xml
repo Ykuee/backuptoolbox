@@ -20,6 +20,7 @@
     <string name="nothing_checked">请先勾选应用。</string>
     <string name="no_backup_found">没有找到该应用的历史备份。</string>
     <string name="menu_log">查看日志</string>
+    <string name="menu_cleanup">清理历史备份</string>
     <string name="menu_about">关于</string>
     <string name="menu_settings">设置</string>
 
