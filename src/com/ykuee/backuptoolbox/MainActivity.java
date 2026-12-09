@@ -200,10 +200,35 @@ public final class MainActivity extends Activity {
         thread(() -> {
             final Map<String, BackupManager.Summary> backed = bm.backupSummaries();
             runOnUiThread(() -> {
+                mergeOrphans(backed);
                 adapter.markBackups(backed);
                 applyFilter();
+                showStatus(statusBase);   // 补完已卸载条目后，项数与占用一起刷新
             });
         });
+    }
+
+    /**
+     * 备份里还有、本机却已经卸载的包补成条目。
+     * 首次启动时列表先于 root 探测出来，那时拿不到备份摘要；探测完再补一遍，
+     * 不必等用户点「刷新」。是否真的卸载以 PackageManager 为准——列表在
+     * 「只看用户应用」时会漏掉系统应用，不能拿列表反推。
+     */
+    private void mergeOrphans(Map<String, BackupManager.Summary> backed) {
+        if (backed == null) return;
+        Set<String> have = new HashSet<>();
+        for (AppEntry e : all) have.add(e.pkg);
+        for (BackupManager.Summary sm : backed.values()) {
+            if (have.contains(sm.pkg)) continue;
+            try {
+                getPackageManager().getPackageInfo(sm.pkg, 0);
+                continue;
+            } catch (Exception ignored) {
+                // 查不到 = 已卸载
+            }
+            all.add(new AppEntry(sm.pkg, sm.name, sm.versionName, sm.versionCode));
+            have.add(sm.pkg);
+        }
     }
 
     private void loadApps() {
@@ -222,22 +247,13 @@ public final class MainActivity extends Activity {
                 return;
             }
             final Map<String, BackupManager.Summary> backed = rooted ? bm.backupSummaries() : null;
-            // 已卸载但留有备份的应用也要列出来，否则那批归档在界面上就没有恢复入口
-            final List<AppEntry> merged = new ArrayList<>(next);
-            if (backed != null) {
-                Set<String> have = new HashSet<>();
-                for (AppEntry e : next) have.add(e.pkg);
-                for (BackupManager.Summary sm : backed.values()) {
-                    if (have.contains(sm.pkg)) continue;
-                    merged.add(new AppEntry(sm.pkg, sm.name, sm.versionName, sm.versionCode));
-                }
-            }
-            final int goneCount = merged.size() - next.size();
-            appendLog("[list] " + next.size() + " 项，含系统应用=" + withSystem
-                    + (goneCount > 0 ? "，另有 " + goneCount + " 个已卸载应用的备份" : ""));
+            final int installed = next.size();
+            appendLog("[list] " + installed + " 项，含系统应用=" + withSystem);
             runOnUiThread(() -> {
                 all.clear();
-                all.addAll(merged);
+                all.addAll(next);
+                // 已卸载但留有备份的应用也要列出来，否则那批归档在界面上就没有恢复入口
+                mergeOrphans(backed);
                 applyFilter();
                 if (backed != null) adapter.markBackups(backed);
                 if (next.size() <= 2) {
@@ -246,8 +262,7 @@ public final class MainActivity extends Activity {
                 } else {
                     String done = pendingStatus;
                     pendingStatus = null;
-                    setBusy(false, done != null ? done : next.size() + " 个应用"
-                            + (goneCount > 0 ? " · 已卸载 " + goneCount + " 个有备份" : ""));
+                    setBusy(false, done != null ? done : next.size() + " 个应用");
                 }
             });
         });
@@ -903,7 +918,10 @@ public final class MainActivity extends Activity {
         String root = rooted ? "root 已连接"
                 : rootProbing ? "正在等待 root 授权…" : "无 root，授权后点「刷新」";
         long used = adapter.backupBytesTotal();
+        int gone = 0;
+        for (AppEntry e : all) if (!e.installed) gone++;
         status.setText(base + "\n" + root + " · " + adapter.getCount() + " 项"
+                + (gone > 0 ? "（已卸载 " + gone + "）" : "")
                 + " · 已选 " + adapter.checkedCount()
                 + " · " + BackupManager.fmt(prefs.format()).ext + " -" + prefs.level()
                 + (used > 0 ? " · 备份占用 " + BackupManager.hb(used) : ""));

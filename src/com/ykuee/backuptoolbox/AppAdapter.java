@@ -2,7 +2,11 @@ package com.ykuee.backuptoolbox;
 
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.BitmapDrawable;
 import android.graphics.drawable.Drawable;
+import android.util.Base64;
 import android.util.LruCache;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -24,6 +28,7 @@ public final class AppAdapter extends BaseAdapter {
     private final LayoutInflater inflater;
     private final PackageManager pm;
     private final Prefs prefs;
+    private final Context ctx;
     private final List<AppEntry> items = new ArrayList<>();
     private final Set<String> checked = new HashSet<>();
     private final Map<String, BackupManager.Summary> marks = new HashMap<>();
@@ -42,6 +47,7 @@ public final class AppAdapter extends BaseAdapter {
         this.inflater = LayoutInflater.from(ctx);
         this.pm = ctx.getPackageManager();
         this.prefs = new Prefs(ctx);
+        this.ctx = ctx.getApplicationContext();
     }
 
     void setItems(List<AppEntry> next) {
@@ -210,7 +216,8 @@ public final class AppAdapter extends BaseAdapter {
             try {
                 got = pm.getApplicationIcon(e.pkg);
             } catch (PackageManager.NameNotFoundException ex) {
-                got = null;
+                // 已卸载的应用拿不到图标，退而用备份时复制下来的 !icon!
+                got = backupIcon(e.pkg);
             }
             if (got == null) return;
             icons.put(e.pkg, got);
@@ -220,5 +227,22 @@ public final class AppAdapter extends BaseAdapter {
                 view.setImageDrawable(d);
             });
         }).start();
+    }
+
+    /** 备份目录里的 !icon!&lt;pkg&gt; 是 PNG；走 root 取 base64 解回位图（列表里通常只有一两个已卸载项）。 */
+    private Drawable backupIcon(String pkg) {
+        String base = prefs.customDir() ? prefs.customPath() : BackupManager.APP_BACKUP;
+        while (base.length() > 1 && base.endsWith("/")) base = base.substring(0, base.length() - 1);
+        String path = base + "/" + pkg + "/!icon!" + pkg;
+        try {
+            Root.Result r = Root.run("base64 " + BackupManager.sq(path) + " 2>/dev/null\n", null, 15);
+            String b64 = r.out.replaceAll("[^A-Za-z0-9+/=]", "");
+            if (b64.length() < 100) return null;
+            byte[] png = Base64.decode(b64, Base64.DEFAULT);
+            Bitmap bmp = BitmapFactory.decodeByteArray(png, 0, png.length);
+            return bmp == null ? null : new BitmapDrawable(ctx.getResources(), bmp);
+        } catch (Exception ex) {
+            return null;
+        }
     }
 }
