@@ -23,19 +23,12 @@ public final class BackupService extends Service {
     private static final String EXTRA_TEXT = "text";
     private static final String ACTION_STOP = "com.ykuee.backuptoolbox.action.STOP";
 
-    private static volatile boolean running;
-
     private NotificationManager nm;
     private PowerManager.WakeLock lock;
     private boolean foregrounded;
 
-    public static boolean isRunning() {
-        return running;
-    }
-
-    /** 开工或刷新进度；服务已在跑时只更新通知文案。 */
+    /** 开工或刷新进度；服务已在跑时只更新通知文案。任务状态本身在 JobState 里。 */
     public static void progress(Context c, String text) {
-        running = true;
         Intent i = new Intent(c, BackupService.class).putExtra(EXTRA_TEXT, text);
         try {
             c.startForegroundService(i);
@@ -45,7 +38,6 @@ public final class BackupService extends Service {
     }
 
     public static void finish(Context c) {
-        running = false;
         try {
             c.startService(new Intent(c, BackupService.class).setAction(ACTION_STOP));
         } catch (Exception ignored) {}
@@ -83,7 +75,6 @@ public final class BackupService extends Service {
 
     @Override
     public void onDestroy() {
-        running = false;
         foregrounded = false;
         stopForeground(STOP_FOREGROUND_REMOVE);
         if (lock != null && lock.isHeld()) lock.release();

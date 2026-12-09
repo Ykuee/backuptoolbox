@@ -52,6 +52,7 @@ public final class AppAdapter extends BaseAdapter {
     }
 
     void setLocked(boolean locked) {
+        if (this.locked == locked) return;   // 进度每 500ms 刷一次，别每次都重建整屏行
         this.locked = locked;
         notifyDataSetChanged();
     }

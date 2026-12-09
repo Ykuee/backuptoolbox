@@ -7,7 +7,6 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.SystemClock;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -26,8 +25,6 @@ import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.File;
-import java.io.FileOutputStream;
 import java.text.Collator;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -50,16 +47,13 @@ public final class MainActivity extends Activity {
     private Button btnBackup, btnRestore, btnRefresh, btnSelectAll, btnSort;
     private ProgressBar progBar;
 
-    // 进度：脚本报 SIZE/PROG/END/MARK 四类行，字节累加放在 Java（设备 shell 只有 32 位算术）
-    private final List<String> jobTags = new ArrayList<>();
-    private final List<Long> jobSizes = new ArrayList<>();
-    private String jobHead = "", jobPhase = "", jobVerb = "已处理";
-    private int jobIndex, jobCount, jobApps;
-    private long jobDone, jobTotal, jobBytes;
-    private long jobUiMs, jobNotifMs, jobStartMs, refT, refD;
+    // 进度状态与日志都住在 JobState（进程级），界面只是它的一个观察者：
+    // 关掉主界面线程照旧在跑，回来 attach 上就接得上同一条进度。
+    private final JobState.Listener jobView = this::applyJob;
+    private String jobText = "";
+    private int jobBar;
 
     private final List<AppEntry> all = new ArrayList<>();
-    private final StringBuilder log = new StringBuilder();
     private volatile boolean busy;
     private volatile boolean rootProbing;
     private boolean rooted;
@@ -84,6 +78,7 @@ public final class MainActivity extends Activity {
         ListView list = (ListView) findViewById(R.id.list);
 
         prefs = new Prefs(this);
+        JobState.init(this);
         adapter = new AppAdapter(this);
         adapter.setOnChanged(this::updateSelectionBar);
         list.setAdapter(adapter);
@@ -120,20 +115,14 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        // 界面可能被回收过，回来先和后台任务对齐，别让人在任务跑着的时候再点一次
-        if (BackupService.isRunning()) {
-            if (!busy) setBusy(true, "任务进行中，详情见菜单「查看日志」…");
-        } else if (busy) {
-            setBusy(false, statusBase);
-        }
         // 设置页可能改了格式、目录、显示与排序，回来一律按新偏好重刷
         if (rooted && !bm.toolsReady()) {
             thread(() -> {
                 try {
                     bm.ensureTools();
-                    appendLog("[root] 压缩工具已重新释放");
+                    JobState.log("[root] 压缩工具已重新释放");
                 } catch (Exception e) {
-                    appendLog("[err] 工具重新释放失败: " + e);
+                    JobState.log("[err] 工具重新释放失败: " + e);
                 }
             });
         }
@@ -141,10 +130,19 @@ public final class MainActivity extends Activity {
         applyFilter();
         if (rooted) refreshBackupMarks();
         showStatus(statusBase);
+        // attach 放最后：有任务在跑的话，它回灌的快照会直接顶掉上面那句状态行
+        JobState.attach(jobView);
+    }
+
+    @Override
+    protected void onPause() {
+        JobState.detach(jobView);
+        super.onPause();
     }
 
     @Override
     protected void onDestroy() {
+        JobState.detach(jobView);
         busy = false;
         super.onDestroy();
     }
@@ -379,18 +377,16 @@ public final class MainActivity extends Activity {
         }
         setBusy(true, "准备备份 " + todo.size() + " 个应用…");
         thread(() -> {
-            jobReset(todo.size(), "已备份");
+            JobState.reset(todo.size(), "已备份");
             int done = 0, fail = 0, empty = 0;
             for (int i = 0; i < todo.size(); i++) {
                 AppEntry e = todo.get(i);
                 final int scope = adapter.scopeOf(e.pkg);
                 final String head = "备份 " + (i + 1) + "/" + todo.size() + "：" + e.label
                         + "（" + BackupManager.scopeName(scope) + "）";
-                jobBegin(head, i + 1);
-                BackupService.progress(this, head);
-                runOnUiThread(() -> setBusy(true, head + "\n测量大小…"));
+                JobState.begin(head, i + 1);
                 try {
-                    Root.Result r = bm.backup(e, scope, this::onJobLine);
+                    Root.Result r = bm.backup(e, scope, JobState::onLine);
                     if (r.ok()) done++;
                     else if (r.code == 3) {
                         empty++;
@@ -404,28 +400,23 @@ public final class MainActivity extends Activity {
                     fail++;
                     appendLog("[err] " + e.pkg + " " + ex);
                 }
-                jobFinishApp();
+                JobState.finishApp();
             }
             if (done > 0 && prefs.backupSelf()) {
-                BackupService.progress(this, "复制 备份工具箱 安装包…");
+                JobState.mark("复制 备份工具箱 安装包…");
                 try {
-                    bm.copySelf(this::appendLog);
+                    bm.copySelf(JobState::log);
                 } catch (Exception ex) {
                     appendLog("[err] 备份自身失败: " + ex);
                 }
             }
-            BackupService.finish(this);
-            final int d = done, f = fail, m = empty;
-            final long bytes = jobBytes;
-            final long ms = SystemClock.elapsedRealtime() - jobStartMs;
-            runOnUiThread(() -> {
-                adapter.clearChecked();
-                adapter.markBackups(bm.backupSummaries());
-                setBusy(false, "备份完成：成功 " + d + "，跳过 " + m + "，失败 " + f
-                        + " · 共 " + BackupManager.hb(bytes) + " · 用时 " + hms(ms)
-                        + " · 格式 " + BackupManager.fmt(prefs.format()).ext
-                        + "\n归档目录 " + bm.displayRoot());
-            });
+            final String msg = "备份完成：成功 " + done + "，跳过 " + empty + "，失败 " + fail
+                    + " · 共 " + BackupManager.hb(JobState.bytesSum())
+                    + " · 用时 " + JobState.hms(JobState.elapsedMs())
+                    + " · 格式 " + BackupManager.fmt(prefs.format()).ext
+                    + "\n归档目录 " + bm.displayRoot();
+            // 收尾文案交给 JobState：界面可能已经不在了，等下一个 attach 的人取走
+            JobState.end(msg, true);
         });
     }
 
@@ -504,32 +495,26 @@ public final class MainActivity extends Activity {
         final String head = "恢复 " + pkg + "（" + BackupManager.scopeName(scope) + "）…";
         setBusy(true, head);
         thread(() -> {
-            jobReset(1, "已恢复");
-            jobBegin(head, 1);
-            BackupService.progress(this, head);
+            JobState.reset(1, "已恢复");
+            JobState.begin(head, 1);
             boolean ok = false;
             try {
-                Root.Result r = bm.restore(pkg, rec, scope, this::onJobLine);
+                Root.Result r = bm.restore(pkg, rec, scope, JobState::onLine);
                 ok = r.ok();
                 appendLog(ok ? "[ok] 恢复完成" : "[err] 恢复失败，退出码 " + r.code);
             } catch (Exception e) {
                 appendLog("[err] " + e);
             }
-            jobFinishApp();
-            BackupService.finish(this);
-            final boolean done = ok;
-            final long bytes = jobBytes > 0 ? jobBytes : jobDone;
-            final long ms = SystemClock.elapsedRealtime() - jobStartMs;
-            runOnUiThread(() -> {
-                adapter.clearChecked();
-                String msg = done
-                        ? "恢复完成：" + pkg + " · " + BackupManager.hb(bytes) + " · 用时 " + hms(ms)
-                        : "恢复未完成：" + pkg + " · 已处理 " + BackupManager.hb(bytes)
-                                + " · 用时 " + hms(ms) + " · 详情见菜单「查看日志」";
-                pendingStatus = msg;
-                setBusy(false, msg);
-                reload();
-            });
+            JobState.finishApp();
+            long b = JobState.bytesSum();
+            if (b == 0) b = JobState.doneBytes();
+            final String size = BackupManager.hb(b);
+            final String took = JobState.hms(JobState.elapsedMs());
+            final String msg = ok
+                    ? "恢复完成：" + pkg + " · " + size + " · 用时 " + took
+                    : "恢复未完成：" + pkg + " · 已处理 " + size
+                            + " · 用时 " + took + " · 详情见菜单「查看日志」";
+            JobState.end(msg, true);
         });
     }
 
@@ -552,18 +537,16 @@ public final class MainActivity extends Activity {
     public boolean onOptionsItemSelected(MenuItem item) {
         int id = item.getItemId();
         if (id == 1) {
-            String text = log.length() == 0 ? "（暂无日志）" : log.toString();
+            String text = JobState.logText();
             TextView tv = new TextView(this);
             tv.setTextIsSelectable(true);
             tv.setPadding(24, 24, 24, 24);
-            tv.setText(text);
+            tv.setText(text.isEmpty() ? "（暂无日志）" : text);
             new AlertDialog.Builder(this)
                     .setTitle("日志")
                     .setView(tv)
                     .setPositiveButton("关闭", null)
-                    .setNeutralButton("清空", (d, w) -> {
-                        synchronized (log) { log.setLength(0); }
-                    })
+                    .setNeutralButton("清空", (d, w) -> JobState.clearLog())
                     .show();
             return true;
         }
@@ -594,205 +577,51 @@ public final class MainActivity extends Activity {
     // ---------- 进度 ----------
 
     /**
-     * 脚本用四类行驱动界面：
-     *   SIZE 段名 字节…   动手前把每段大小全部报完，构成分母
-     *   PROG 段名 字节    探针每 2 秒报一次本段已处理字节
-     *   END  段名         本段结束（极小的段跑不满一个采样周期，靠它推进度）
-     *   MARK 文案         当前阶段名，解释进度条为什么 momentarily 不动
-     * 设备上的 mksh 只有 32 位算术，所以字节累加一律放在这里做。
-     * 这些行不进日志，否则一次长任务能刷出上千行。
+     * JobState 的回调，跑在主线程。attach 回来时、以及任务每推进一步时都会被调，
+     * 所以「回到界面接上进度」和「进度刷新」走的是同一条路径。
      */
-    private void onJobLine(String line) {
-        if (line == null) return;
-        String[] p = line.split(" ");
-        if (p.length >= 3 && ("[bk]".equals(p[0]) || "[rs]".equals(p[0]))) {
-            if ("SIZE".equals(p[1])) {
-                long sum = 0;
-                for (int i = 3; i < p.length; i++) {
-                    try {
-                        sum += Long.parseLong(p[i]);
-                    } catch (NumberFormatException ignored) {}
-                }
-                jobSize(p[2], sum);
-                return;
-            }
-            if ("PROG".equals(p[1])) {
-                try {
-                    jobProg(p[2], Long.parseLong(p[3]));
-                } catch (Exception ignored) {}
-                return;
-            }
-            if ("END".equals(p[1])) {
-                jobPartEnd(p[2]);
-                return;
-            }
-            if ("MARK".equals(p[1])) {
-                jobPhase = line.substring(p[0].length() + p[1].length() + 2).trim();
-                jobUiMs = 0;
-                refT = 0;
-                refD = jobDone;
-                tick();
-                return;
-            }
-            if ("DONE".equals(p[1])) jobSnap();
+    private void applyJob(JobState.Snapshot s) {
+        if (s.finish != null) pendingStatus = s.finish;
+        if (s.running) {
+            if (s.head.isEmpty()) jobText = s.line;
+            else if (s.line.isEmpty()) jobText = s.head;   // 刚开始测量大小，还没有进度行
+            else jobText = s.head + "\n" + s.line;
+            jobBar = s.bar;
+            setBusy(true, jobText);
+            return;
         }
-        appendLog(line);
-    }
-
-    private void jobSize(String tag, long bytes) {
-        if (jobTags.contains(tag)) return;
-        jobTags.add(tag);
-        jobSizes.add(bytes);
-        jobTotal += bytes;
-    }
-
-    private void jobProg(String tag, long bytes) {
-        int i = jobTags.indexOf(tag);
-        if (i < 0) return;
-        long part = jobSizes.get(i);
-        if (bytes > part) bytes = part;
-        long done = jobBase(i) + bytes;
-        if (done <= jobDone) return;
-        jobDone = done;
-        tick();
-    }
-
-    private void jobPartEnd(String tag) {
-        int i = jobTags.indexOf(tag);
-        if (i < 0) return;
-        long done = jobBase(i) + jobSizes.get(i);
-        if (done <= jobDone) return;
-        jobDone = done;
-        // 下一段是另一个压缩进程，跨段的窗口会把「上一段已完成」当成刚跑出来的量
-        refT = 0;
-        refD = jobDone;
-        tick();
-    }
-
-    private void jobSnap() {
-        if (jobTotal <= jobDone) return;
-        jobDone = jobTotal;
-        tick();
-    }
-
-    /** 段 i 之前所有段的字节和，用于把「本段进度」换算成整个应用的累计进度。 */
-    private long jobBase(int i) {
-        long b = 0;
-        for (int k = 0; k < i; k++) b += jobSizes.get(k);
-        return b;
-    }
-
-    private void jobReset(int count, String verb) {
-        jobCount = count;
-        jobApps = 0;
-        jobBytes = 0;
-        jobVerb = verb;
-        jobStartMs = SystemClock.elapsedRealtime();
-    }
-
-    private void jobBegin(String head, int index) {
-        jobHead = head;
-        jobIndex = index;
-        jobDone = 0;
-        jobTotal = 0;
-        jobPhase = "测量大小…";
-        jobTags.clear();
-        jobSizes.clear();
-        refT = 0;
-        refD = 0;
-    }
-
-    /** 一个应用结束：把它的总量记下来，用来推算后面还没开始的应用。 */
-    private void jobFinishApp() {
-        if (jobTotal > 0) {
-            jobBytes += jobTotal;
-            jobApps++;
+        jobText = "";
+        jobBar = 0;
+        setBusy(false, s.finish != null ? s.finish : statusBase);
+        // 归档多了或变了就补一次刷新；pendingStatus 会把完成文案再贴回去，不被刷新顶掉
+        if (s.reload) {
+            adapter.clearChecked();
+            reload();
         }
     }
 
-    private void tick() {
-        long now = SystemClock.elapsedRealtime();
-        long rate = 0;
-        // 取样窗口至少 2 秒：低于这个长度时一次调度抖动就能把速度算成 0
-        if (refT > 0 && now - refT >= 2000 && jobDone >= refD) {
-            rate = (jobDone - refD) * 1000 / (now - refT);
-        }
-        if (refT == 0 || now - refT >= 6000 || jobDone < refD) {
-            refT = now;
-            refD = jobDone;
-        }
-        long remain = jobTotal > jobDone ? jobTotal - jobDone : 0;
-        long appMs = rate > 0 ? remain * 1000 / rate : -1;
-        long allMs = -1;
-        if (rate > 0 && (jobCount <= 1 || jobApps >= 1 || jobTotal > 0)) {
-            // 第一个应用跑完前没有均值可用，先拿本应用的体量当前面的预估：
-            // 批量任务从一开始就有「全部剩」，跑完一个后自动换成真实均值。
-            long avg = jobApps > 0 ? jobBytes / jobApps : jobTotal;
-            long rest = jobCount > jobIndex ? avg * (jobCount - jobIndex) : 0;
-            allMs = (remain + rest) * 1000 / rate;
-        }
-        render(rate, appMs, allMs);
-    }
-
-    private void render(long rate, long appMs, long allMs) {
-        long now = SystemClock.elapsedRealtime();
-        StringBuilder b = new StringBuilder();
-        b.append(jobTotal > 0
-                ? (int) Math.min(100, jobDone * 100 / jobTotal) + "%" : "大小未知");
-        b.append(" · ").append(jobVerb).append(' ')
-                .append(BackupManager.hb(jobDone)).append('/').append(BackupManager.hb(jobTotal));
-        if (rate > 0) b.append(" · ").append(BackupManager.hb(rate)).append("/s");
-        else b.append(" · 测速中");
-        if (!jobPhase.isEmpty()) b.append(" · ").append(jobPhase);
-        if (jobCount > 1) b.append(" · 累计 ").append(BackupManager.hb(jobBytes + jobDone));
-        b.append(" · 已用 ").append(hms(Math.max(0, now - jobStartMs)));
-        if (jobCount <= 1) {
-            if (appMs >= 0) b.append(" · 还剩 ").append(hms(appMs));
-        } else {
-            if (appMs >= 0) b.append(" · 本应用剩 ").append(hms(appMs));
-            if (allMs >= 0) b.append(" · 全部剩 ").append(hms(allMs));
-        }
-        final String line = b.toString();
-        final int p = jobTotal > 0 ? (int) Math.min(1000, jobDone * 1000 / jobTotal) : 0;
-        final String head = jobHead;
-        if (now - jobUiMs >= 500) {
-            jobUiMs = now;
-            runOnUiThread(() -> {
-                progBar.setVisibility(View.VISIBLE);
-                progBar.setProgress(p);
-                showStatus(head + "\n" + line);
-            });
-        }
-        if (now - jobNotifMs >= 1500) {
-            jobNotifMs = now;
-            BackupService.progress(this, head + "\n" + line);
-        }
-    }
-
-    private static String hms(long ms) {
-        long s = Math.max(0, ms / 1000);
-        if (s < 60) return s + " 秒";
-        long m = s / 60;
-        if (m < 60) return m + " 分 " + (s % 60) + " 秒";
-        return m / 60 + " 小时 " + (m % 60) + " 分";
-    }
 
     // ---------- 小工具 ----------
 
+    /**
+     * 界面加锁。任务在跑时一律以 JobState 为准：b 传 false 也不会解锁，
+     * 否则一次列表刷新就会把还在跑的任务「解除」，让人以为能再点一次备份。
+     */
     private void setBusy(boolean b, String msg) {
-        busy = b;
+        boolean job = JobState.isRunning();
+        busy = b || job;
         // 界面还看得见时别让它自己熄屏；熄屏后靠 BackupService 的 PARTIAL_WAKE_LOCK 续命
-        if (b) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (busy) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        progBar.setVisibility(b ? View.VISIBLE : View.GONE);
-        if (!b) progBar.setProgress(0);
-        showStatus(msg);
-        adapter.setLocked(b);
-        btnBackup.setEnabled(!b);
-        btnRestore.setEnabled(!b);
-        btnRefresh.setEnabled(!b);
-        btnSelectAll.setEnabled(!b);
-        btnSort.setEnabled(!b);
+        progBar.setVisibility(busy ? View.VISIBLE : View.GONE);
+        progBar.setProgress(job ? jobBar : 0);
+        showStatus(job ? jobText : msg);
+        adapter.setLocked(busy);
+        btnBackup.setEnabled(!busy);
+        btnRestore.setEnabled(!busy);
+        btnRefresh.setEnabled(!busy);
+        btnSelectAll.setEnabled(!busy);
+        btnSort.setEnabled(!busy);
     }
 
     private void showStatus(String base) {
@@ -806,35 +635,9 @@ public final class MainActivity extends Activity {
                 + (used > 0 ? " · 备份占用 " + BackupManager.hb(used) : ""));
     }
 
+    /** 日志本体住在 JobState（进程级）：界面重建之后，还在跑的任务不会把日志丢掉。 */
     private void appendLog(String line) {
-        if (line == null) return;
-        synchronized (log) {
-            log.append(line).append('\n');
-            // 日志只保留尾部，避免长时间运行后内存无上限增长
-            while (log.length() > 60000) {
-                int cut = log.indexOf("\n", log.length() - 50000);
-                if (cut < 0) break;
-                log.delete(0, cut + 1);
-            }
-        }
-        persist(line);
-    }
-
-    /** 同步落一份到 files/log/run.log，超过上限直接重开，保证有界。 */
-    private void persist(String line) {
-        try {
-            File dir = new File(getFilesDir(), "log");
-            if (!dir.isDirectory() && !dir.mkdirs()) return;
-            File f = new File(dir, "run.log");
-            if (f.length() > 200_000 && !f.delete()) return;
-            try (FileOutputStream os = new FileOutputStream(f, true)) {
-                String stamp = new java.text.SimpleDateFormat("MM-dd HH:mm:ss", Locale.US)
-                        .format(new java.util.Date());
-                os.write((stamp + " " + line + "\n").getBytes("UTF-8"));
-            }
-        } catch (Exception ignored) {
-            // 日志写不下去不影响备份恢复本身
-        }
+        JobState.log(line);
     }
 
     private void toast(String s) {
